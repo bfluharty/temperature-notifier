@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: Scheduled temperature-based battery and cold-weather notifications.
+Description: Scheduled temperature-based battery, cold-weather, and water-drum notifications.
 
 Parameters:
   ScheduleTimeZone:
@@ -34,6 +34,7 @@ Resources:
               Resource:
                 - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/temperature-notifier/is-inside
                 - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/temperature-notifier/cold-weather-action-required
+                - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/temperature-notifier/drum-drained
       Events:
         DailyTemperatureCheck:
           Type: ScheduleV2
@@ -51,6 +52,14 @@ Resources:
       Type: String
       Value: 'false'
       Description: Whether the cold-weather fluids and paint reminder has been sent.
+
+  DrumDrainedState:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /temperature-notifier/drum-drained
+      Type: String
+      Value: 'false'
+      Description: Whether the water drum is currently drained.
 
   TemperatureNotifierLogGroup:
     Type: AWS::Logs::LogGroup

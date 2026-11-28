@@ -10,6 +10,7 @@ BATTERIES_INSIDE_PARAMETER: Final[str] = "/temperature-notifier/is-inside"
 COLD_WEATHER_ACTION_PARAMETER: Final[str] = (
     "/temperature-notifier/cold-weather-action-required"
 )
+DRUM_DRAINED_PARAMETER: Final[str] = "/temperature-notifier/drum-drained"
 
 # Open-Meteo request settings.
 FORECAST_URL: Final[str] = "https://api.open-meteo.com/v1/forecast"
@@ -22,6 +23,10 @@ STATE_INSIDE: Final[str] = "true"
 STATE_OUTSIDE: Final[str] = "false"
 STATE_ACTION_REQUIRED: Final[str] = "true"
 STATE_ACTION_NOT_REQUIRED: Final[str] = "false"
+
+# Water-drum forecast windows, in hours.
+DRUM_DRAIN_FORECAST_HOURS: Final[int] = 24
+DRUM_REATTACH_FORECAST_HOURS: Final[int] = 48
 
 # Slack handle
 SLACK_HANDLE: Final[str] = "<@U0CBULW92VC>"

@@ -10,6 +10,13 @@ asks you to take them back out. Each notification is sent only once per crossing
 of the threshold. If a battery action is also needed, both actions are combined
 in one Slack message.
 
+The notifier also checks the next 24 hours for consecutive cold periods: 12
+hours at or below 32°F, 6 hours at or below 29°F, 3 hours at or below 27°F, or
+1 hour at or below 24°F will trigger a water-drum draining reminder. After the
+drum is marked drained, it sends a reattachment reminder once all temperatures
+in the next 48 hours are above 35°F. These messages share the daily Slack
+notification and the drum state is stored in SSM Parameter Store.
+
 ## Deploy
 
 The project uses AWS SAM and targets Python 3.12. Install the SAM CLI, configure

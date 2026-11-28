@@ -1,5 +1,5 @@
 import logging
-from datetime import UTC
+from datetime import UTC, timedelta
 from datetime import datetime as real_datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -210,17 +210,151 @@ def test_cold_weather_state_is_not_updated_when_notification_fails():
     set_value.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("threshold", "required_hours"),
+    [(32, 12), (29, 6), (27, 3), (24, 1)],
+)
+def test_drum_drain_triggers_for_each_consecutive_cold_rule(threshold, required_hours):
+    forecast = [40] * 48
+    forecast[4 : 4 + required_hours] = [threshold] * required_hours
+
+    assert main._action_for_drum_conditions("false", forecast) == (
+        "Drain water drum",
+        "true",
+    )
+
+
+def test_drum_drain_requires_consecutive_hours():
+    forecast = [40] * 48
+    forecast[0:6] = [32] * 6
+    forecast[6] = 33
+    forecast[7:13] = [32] * 6
+
+    assert main._action_for_drum_conditions("false", forecast) == (None, None)
+
+
+def test_drum_drain_ignores_cold_hours_after_the_first_24():
+    forecast = [40] * 24 + [24] * 24
+
+    assert main._action_for_drum_conditions("false", forecast) == (None, None)
+
+
+def test_drained_state_suppresses_repeat_drain_alerts():
+    forecast = [24] * 48
+
+    assert main._action_for_drum_conditions("true", forecast) == (None, None)
+
+
+def test_drum_reattaches_only_when_all_48_hours_are_above_35():
+    forecast = [36] * 48
+    assert main._action_for_drum_conditions("true", forecast) == (
+        "Reattach water drum",
+        "false",
+    )
+
+    forecast[-1] = 35
+    assert main._action_for_drum_conditions("true", forecast) == (None, None)
+
+
+def test_decide_action_notifies_before_updating_drum_state():
+    events = []
+    forecast = [40] * 48
+    forecast[:12] = [32] * 12
+    with (
+        patch.object(
+            main,
+            "get_value",
+            side_effect=lambda name, **_kwargs: {
+                main.BATTERIES_INSIDE_PARAMETER: "true",
+                main.COLD_WEATHER_ACTION_PARAMETER: "false",
+                main.DRUM_DRAINED_PARAMETER: "false",
+            }[name],
+        ),
+        patch.object(
+            main, "notify_slack", side_effect=lambda message: events.append(("slack", message))
+        ),
+        patch.object(
+            main,
+            "set_value",
+            side_effect=lambda name, value: events.append((name, value)),
+        ),
+    ):
+        main._decide_action(40, 40, config(), drum_forecast=forecast)
+
+    assert events == [
+        ("slack", expected_notification("Drain water drum")),
+        (main.DRUM_DRAINED_PARAMETER, "true"),
+    ]
+
+
+def test_decide_action_notifies_before_marking_drum_reattached():
+    events = []
+    with (
+        patch.object(
+            main,
+            "get_value",
+            side_effect=lambda name, **_kwargs: {
+                main.BATTERIES_INSIDE_PARAMETER: "true",
+                main.COLD_WEATHER_ACTION_PARAMETER: "false",
+                main.DRUM_DRAINED_PARAMETER: "true",
+            }[name],
+        ),
+        patch.object(
+            main,
+            "notify_slack",
+            side_effect=lambda message: events.append(("slack", message)),
+        ),
+        patch.object(
+            main,
+            "set_value",
+            side_effect=lambda name, value: events.append((name, value)),
+        ),
+    ):
+        main._decide_action(40, 40, config(), [36] * 48)
+
+    assert events == [
+        ("slack", expected_notification("Reattach water drum")),
+        (main.DRUM_DRAINED_PARAMETER, "false"),
+    ]
+
+
+def test_drum_state_is_not_updated_when_slack_notification_fails():
+    forecast = [40] * 48
+    forecast[:12] = [32] * 12
+    with (
+        patch.object(
+            main,
+            "get_value",
+            side_effect=lambda name, **_kwargs: {
+                main.BATTERIES_INSIDE_PARAMETER: "true",
+                main.COLD_WEATHER_ACTION_PARAMETER: "false",
+                main.DRUM_DRAINED_PARAMETER: "false",
+            }[name],
+        ),
+        patch.object(
+            main, "notify_slack", side_effect=RuntimeError("Slack unavailable")
+        ),
+        patch.object(main, "set_value") as set_value,
+        pytest.raises(RuntimeError, match="Slack unavailable"),
+    ):
+        main._decide_action(40, 40, config(), drum_forecast=forecast)
+
+    set_value.assert_not_called()
+
+
 def test_main_evaluates_forecast_window_from_current_local_hour(caplog):
+    hourly_temperatures = [48, 55] + [60] * 46
+    hourly_times = [
+        (real_datetime(2026, 1, 2, 6) + timedelta(hours=index)).strftime(
+            "%Y-%m-%dT%H:00"
+        )
+        for index in range(len(hourly_temperatures) + 1)
+    ]
     forecast = {
         "utc_offset_seconds": -5 * 60 * 60,
         "hourly": {
-            "time": [
-                "2026-01-02T06:00",
-                "2026-01-02T07:00",
-                "2026-01-02T08:00",
-                "2026-01-02T09:00",
-            ],
-            "temperature_2m": [20, 48, 55, 95],
+            "time": hourly_times,
+            "temperature_2m": [20] + hourly_temperatures,
         },
     }
     loaded_config = config(forecast_length=2)
@@ -228,14 +362,14 @@ def test_main_evaluates_forecast_window_from_current_local_hour(caplog):
     with (
         patch.object(main.config_loader, "load_config", return_value=loaded_config),
         patch.object(main, "get_forecast", return_value=forecast),
-        patch.object(main, "decide_action") as decide_action,
+        patch.object(main, "_decide_action") as decide_action,
         patch.object(
             main, "datetime", fixed_datetime(real_datetime(2026, 1, 2, 12, tzinfo=UTC))
         ),
     ):
         main.main()
 
-    decide_action.assert_called_once_with(48, 55, loaded_config)
+    decide_action.assert_called_once_with(48, 55, loaded_config, hourly_temperatures)
     assert "Forecast window (2 hours): minimum 48.0 F, maximum 55.0 F" in caplog.text
 
 
@@ -264,6 +398,20 @@ def test_forecast_window_rejects_a_window_with_no_temperatures():
         main._forecast_temperatures(
             forecast,
             forecast_length=1,
+            now=real_datetime(2026, 1, 2, 8, tzinfo=UTC),
+        )
+
+
+def test_forecast_window_rejects_an_incomplete_requested_horizon():
+    forecast = {
+        "utc_offset_seconds": 0,
+        "hourly": {"time": ["2026-01-02T08:00"], "temperature_2m": [55]},
+    }
+
+    with pytest.raises(RuntimeError, match="only 1 temperatures.*requested 2-hour"):
+        main._forecast_temperatures(
+            forecast,
+            forecast_length=2,
             now=real_datetime(2026, 1, 2, 8, tzinfo=UTC),
         )
 

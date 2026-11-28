@@ -11,6 +11,9 @@ from . import config_loader
 from .constants import (
     BATTERIES_INSIDE_PARAMETER,
     COLD_WEATHER_ACTION_PARAMETER,
+    DRUM_DRAIN_FORECAST_HOURS,
+    DRUM_DRAINED_PARAMETER,
+    DRUM_REATTACH_FORECAST_HOURS,
     FORECAST_TIMEZONE,
     FORECAST_URL,
     LATITUDE_PARAMETER,
@@ -88,7 +91,40 @@ def _forecast_temperatures(
     selected = temperatures[starting_index : starting_index + forecast_length]
     if not selected:
         raise RuntimeError("Forecast contains no temperatures for the requested window")
+    if len(selected) != forecast_length:
+        raise RuntimeError(
+            f"Forecast contains only {len(selected)} temperatures for the requested "
+            f"{forecast_length}-hour window"
+        )
     return selected
+
+
+def _action_for_drum_conditions(
+    drained_state: str, forecast: list[float]
+) -> tuple[str | None, str | None]:
+    """Return a drum notification and state transition for the 24/48-hour forecast."""
+    if len(forecast) != DRUM_REATTACH_FORECAST_HOURS:
+        raise RuntimeError(
+            f"Drum forecast must contain exactly {DRUM_REATTACH_FORECAST_HOURS} hours"
+        )
+    if drained_state not in (STATE_ACTION_REQUIRED, STATE_ACTION_NOT_REQUIRED):
+        raise RuntimeError(f"Invalid drum-drained state: {drained_state!r}")
+
+    drain_conditions = ((32, 12), (29, 6), (27, 3), (24, 1))
+    if drained_state == STATE_ACTION_NOT_REQUIRED:
+        for threshold, required_hours in drain_conditions:
+            consecutive_hours = 0
+            for temperature in forecast[:DRUM_DRAIN_FORECAST_HOURS]:
+                if temperature <= threshold:
+                    consecutive_hours += 1
+                    if consecutive_hours >= required_hours:
+                        return "Drain water drum", STATE_ACTION_REQUIRED
+                else:
+                    consecutive_hours = 0
+    elif all(temperature > 35 for temperature in forecast):
+        return "Reattach water drum", STATE_ACTION_NOT_REQUIRED
+
+    return None, None
 
 
 def _action_for_conditions(
@@ -112,9 +148,21 @@ def _action_for_conditions(
 
 
 def decide_action(
-    today_min_temp: float, today_max_temp: float, config: config_loader.Config
+    today_min_temp: float,
+    today_max_temp: float,
+    config: config_loader.Config,
 ) -> None:
     """Notify Slack and persist state when the temperature requires a transition."""
+    _decide_action(today_min_temp, today_max_temp, config, drum_forecast=None)
+
+
+def _decide_action(
+    today_min_temp: float,
+    today_max_temp: float,
+    config: config_loader.Config,
+    drum_forecast: list[float] | None,
+) -> None:
+    """Notify Slack and persist state for the daily and water-drum actions."""
     inside_state = get_value(BATTERIES_INSIDE_PARAMETER, with_decryption=False)
     cold_action_state = get_value(COLD_WEATHER_ACTION_PARAMETER, with_decryption=False)
     battery_action, next_battery_state = _action_for_conditions(
@@ -129,6 +177,15 @@ def decide_action(
     elif cold_action_state == STATE_ACTION_REQUIRED and today_min_temp > 35:
         actions.append("Take out fluids and paint")
         next_cold_action_state = STATE_ACTION_NOT_REQUIRED
+
+    next_drum_state = None
+    if drum_forecast is not None:
+        drum_state = get_value(DRUM_DRAINED_PARAMETER, with_decryption=False)
+        drum_action, next_drum_state = _action_for_drum_conditions(
+            drum_state, drum_forecast
+        )
+        if drum_action is not None:
+            actions.append(drum_action)
 
     message = (
         f" {SLACK_HANDLE} " + "; ".join(actions)
@@ -149,19 +206,33 @@ def decide_action(
         logger.info("Cold-weather action state changed to %s", next_cold_action_state)
     else:
         logger.info("No cold-weather action state change required")
+    if next_drum_state is not None:
+        set_value(DRUM_DRAINED_PARAMETER, next_drum_state)
+        logger.info("Drum-drained state changed to %s", next_drum_state)
+    else:
+        logger.info("No drum-drained state change required")
 
 
 def main() -> None:
     """Run one forecast evaluation and notification cycle."""
     config = config_loader.load_config()
-    temperatures = _forecast_temperatures(get_forecast(), config.forecast_length)
+    forecast = get_forecast()
+    all_temperatures = _forecast_temperatures(
+        forecast, max(config.forecast_length, DRUM_REATTACH_FORECAST_HOURS)
+    )
+    temperatures = all_temperatures[: config.forecast_length]
     logger.info(
         "Forecast window (%d hours): minimum %.1f F, maximum %.1f F",
         len(temperatures),
         min(temperatures),
         max(temperatures),
     )
-    decide_action(min(temperatures), max(temperatures), config)
+    _decide_action(
+        min(temperatures),
+        max(temperatures),
+        config,
+        all_temperatures[:DRUM_REATTACH_FORECAST_HOURS],
+    )
 
 
 def lambda_handler(event: Mapping[str, Any], context: Any) -> dict[str, Any]:
